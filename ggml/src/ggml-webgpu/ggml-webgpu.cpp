@@ -1572,23 +1572,57 @@ static webgpu_encoded_op ggml_webgpu_ssm_scan(webgpu_context & ctx,
 static webgpu_encoded_op ggml_webgpu_rwkv_wkv7(webgpu_context & ctx, ggml_tensor * dst) {
     ggml_webgpu_shader_lib_context shader_lib_ctx = {};
     shader_lib_ctx.src2                           = dst->src[2];
-    webgpu_pipeline pipeline                      = ctx->shader_lib->get_rwkv_wkv7_pipeline(shader_lib_ctx);
 
     const uint32_t n_heads  = dst->src[2]->ne[1];
     const uint32_t n_tokens = dst->src[2]->ne[2];
     const uint32_t n_seqs   = dst->src[6]->ne[1];
 
-    ggml_tensor *                     tensors[8] = { dst->src[0], dst->src[1], dst->src[2], dst->src[3],
-                                                     dst->src[4], dst->src[5], dst->src[6], dst };
-    std::vector<uint32_t>             params     = { n_heads, n_tokens, n_tokens / n_seqs };
-    std::vector<wgpu::BindGroupEntry> entries;
-    entries.reserve(8);
-
-    for (uint32_t i = 0; i < 8; ++i) {
-        params.push_back(ggml_webgpu_tensor_misalignment(ctx, tensors[i]) / sizeof(float));
-        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, i, tensors[i]));
+    ggml_tensor *        tensors[] = { dst->src[0], dst->src[1], dst->src[2], dst->src[3],
+                                       dst->src[4], dst->src[5], dst->src[6], dst };
+    wgpu::BindGroupEntry ranges[8];
+    uint32_t             order[] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    uint32_t             groups[8];
+    for (uint32_t idx : order) {
+        ranges[idx] = ggml_webgpu_make_tensor_bind_group_entry(ctx, 0, tensors[idx]);
+    }
+    std::stable_sort(std::begin(order), std::end(order),
+                     [&](uint32_t lhs, uint32_t rhs) { return ranges[lhs].offset < ranges[rhs].offset; });
+    for (uint32_t idx : order) {
+        auto & range = ranges[idx];
+        groups[idx]  = idx;
+        for (uint32_t prev : order) {
+            if (prev == idx) {
+                break;
+            }
+            auto & merged = ranges[prev];
+            if (groups[prev] == prev && merged.buffer.Get() == range.buffer.Get() &&
+                range.offset < merged.offset + merged.size) {
+                merged.size = std::max(merged.size, range.offset - merged.offset + range.size);
+                groups[idx] = prev;
+                break;
+            }
+        }
     }
 
+    std::vector<uint32_t>             params = { n_heads, n_tokens, n_tokens / n_seqs };
+    std::vector<wgpu::BindGroupEntry> entries;
+    entries.reserve(8);
+    uint32_t slots[8];
+    uint32_t group_slots[8];
+    std::fill(std::begin(group_slots), std::end(group_slots), UINT32_MAX);
+    for (uint32_t idx = 0; idx < 8; ++idx) {
+        const uint32_t group = groups[idx];
+        auto &         range = ranges[group];
+        if (group_slots[group] == UINT32_MAX) {
+            group_slots[group] = entries.size();
+            range.binding      = group_slots[group];
+            entries.push_back(range);
+        }
+        slots[idx] = group_slots[group];
+        params.push_back((ggml_webgpu_tensor_offset(tensors[idx]) - range.offset) / sizeof(float));
+    }
+
+    webgpu_pipeline pipeline = ctx->shader_lib->get_rwkv_wkv7_pipeline(shader_lib_ctx, slots, entries.size());
     return ggml_backend_webgpu_build(ctx, pipeline, std::move(params), std::move(entries), n_heads, n_seqs);
 }
 
@@ -5417,13 +5451,30 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
             break;
         case GGML_OP_RWKV_WKV7:
             {
+                const auto &  limits    = ctx->webgpu_global_ctx->capabilities.limits;
                 const int64_t head_size = src2->ne[0];
-                supports_op =
-                    op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
-                    src2->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32 &&
-                    op->src[4]->type == GGML_TYPE_F32 && op->src[5]->type == GGML_TYPE_F32 &&
-                    op->src[6]->type == GGML_TYPE_F32 && (head_size == 64 || head_size == 128) &&
-                    head_size <= ctx->webgpu_global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
+                supports_op = op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
+                              src2->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32 &&
+                              op->src[4]->type == GGML_TYPE_F32 && op->src[5]->type == GGML_TYPE_F32 &&
+                              op->src[6]->type == GGML_TYPE_F32 && (head_size == 64 || head_size == 128) &&
+                              head_size <= limits.maxComputeInvocationsPerWorkgroup;
+                for (int idx = 0; supports_op && idx < 7; ++idx) {
+                    const auto * src  = op->src[idx];
+                    const auto * base = src->view_src;
+                    if (ggml_nbytes(src) > limits.maxStorageBufferBindingSize) {
+                        supports_op = false;
+                    } else if (base && ggml_nbytes(base) > limits.maxStorageBufferBindingSize) {
+                        size_t bound_size = 0;
+                        for (int other = 0; other < 7; ++other) {
+                            const auto * view = op->src[other];
+                            if (view->view_src == base) {
+                                bound_size +=
+                                    ggml_nbytes(view) + view->view_offs % limits.minStorageBufferOffsetAlignment;
+                            }
+                        }
+                        supports_op = bound_size <= limits.maxStorageBufferBindingSize;
+                    }
+                }
             }
             break;
         case GGML_OP_GATED_DELTA_NET:
