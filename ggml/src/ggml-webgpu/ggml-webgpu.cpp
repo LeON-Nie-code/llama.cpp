@@ -173,6 +173,7 @@ struct webgpu_capabilities {
     wgpu::Limits limits;
     bool         supports_subgroups       = false;
     bool         supports_subgroup_matrix = false;
+    bool         supports_f32_scores      = false;
     bool         supports_dot_product     = false;
 
     uint32_t sg_mat_m = 0;
@@ -2396,6 +2397,7 @@ static ggml_webgpu_flash_attn_op ggml_webgpu_flash_attn_prepare(webgpu_context &
     op.shader_lib_ctx.dst                      = dst;
     op.shader_lib_ctx.supports_subgroups       = ctx->global_ctx->capabilities.supports_subgroups;
     op.shader_lib_ctx.supports_subgroup_matrix = ctx->global_ctx->capabilities.supports_subgroup_matrix;
+    op.shader_lib_ctx.supports_f32_scores      = ctx->global_ctx->capabilities.supports_f32_scores;
     op.shader_lib_ctx.max_wg_size              = ctx->global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
     op.shader_lib_ctx.wg_mem_limit_bytes       = ctx->global_ctx->capabilities.limits.maxComputeWorkgroupStorageSize;
     op.shader_lib_ctx.sg_mat_m                 = ctx->global_ctx->capabilities.sg_mat_m;
@@ -5018,6 +5020,17 @@ static void create_webgpu_device(ggml_backend_webgpu_reg_context * ctx) {
                 ctx->webgpu_global_ctx->capabilities.sg_mat_n = config.N;
                 ctx->webgpu_global_ctx->capabilities.sg_mat_k = config.K;
                 valid_subgroup_matrix_config                  = true;
+
+                // QK and PV must use the same subgroup matrix dimensions.
+                for (size_t j = 0; j < subgroup_matrix_configs.configCount; ++j) {
+                    const auto & other = subgroup_matrix_configs.configs[j];
+                    if (other.componentType == wgpu::SubgroupMatrixComponentType::F16 &&
+                        other.resultComponentType == wgpu::SubgroupMatrixComponentType::F32 &&
+                        other.M == config.M && other.N == config.N && other.K == config.K) {
+                        ctx->webgpu_global_ctx->capabilities.supports_f32_scores = true;
+                        break;
+                    }
+                }
                 break;
             }
         }
@@ -5458,7 +5471,8 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
                                                 ggml_webgpu_flash_attn_v_direct(src0, src2, capabilities.sg_mat_k);
                 const uint32_t max_kv_tile    = ggml_webgpu_flash_attn_max_kv_tile(
                     capabilities.limits.maxComputeWorkgroupStorageSize, q_tile, kv_granularity, (uint32_t) src0->ne[0],
-                    (uint32_t) src2->ne[0], op->src[3] != nullptr, kv_direct);
+                    (uint32_t) src2->ne[0], op->src[3] != nullptr, kv_direct,
+                    use_subgroup_matrix && capabilities.supports_f32_scores);
                 // get_flash_attn_pipeline falls back to the register tile path when the subgroup matrix tile does not fit
                 const uint32_t fallback_kv_tile =
                     use_subgroup_matrix ?

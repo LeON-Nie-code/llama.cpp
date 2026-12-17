@@ -90,6 +90,7 @@ struct ggml_webgpu_shader_lib_context {
     size_t      wg_mem_limit_bytes       = 0;
     bool        supports_subgroups       = false;
     bool        supports_subgroup_matrix = false;
+    bool        supports_f32_scores      = false;
     uint32_t    sg_mat_m                 = 0;
     uint32_t    sg_mat_n                 = 0;
     uint32_t    sg_mat_k                 = 0;
@@ -951,7 +952,8 @@ inline size_t ggml_webgpu_flash_attn_wg_mem_bytes(uint32_t q_tile,
                                                   uint32_t head_dim_qk,
                                                   uint32_t head_dim_v,
                                                   bool     has_mask,
-                                                  bool     kv_direct) {
+                                                  bool     kv_direct,
+                                                  bool     f32_scores) {
     const uint32_t max_head_dim = std::max(head_dim_qk, head_dim_v);
     size_t         f16_elems    = 0;
     size_t         f32_elems    = 0;
@@ -961,7 +963,12 @@ inline size_t ggml_webgpu_flash_attn_wg_mem_bytes(uint32_t q_tile,
         f32_elems += kv_tile * max_head_dim;  // kv_shmem
     }
     f32_elems += q_tile * head_dim_v;         // o_shmem
-    if (has_mask) {
+    if (f32_scores) {
+        f16_elems += q_tile * kv_tile;        // probabilities for PV
+        if (has_mask) {
+            f16_elems += q_tile * kv_tile;    // mask_shmem
+        }
+    } else if (has_mask) {
         f32_elems += q_tile * kv_tile;        // mask_shmem
     }
     f32_elems += q_tile * kv_tile;            // inter_shmem
@@ -976,14 +983,15 @@ inline uint32_t ggml_webgpu_flash_attn_max_kv_tile(size_t   limit_bytes,
                                                    uint32_t head_dim_qk,
                                                    uint32_t head_dim_v,
                                                    bool     has_mask,
-                                                   bool     kv_direct) {
+                                                   bool     kv_direct,
+                                                   bool     f32_scores = false) {
     const size_t base_q_bytes =
-        ggml_webgpu_flash_attn_wg_mem_bytes(q_tile, 0, head_dim_qk, head_dim_v, has_mask, kv_direct);
+        ggml_webgpu_flash_attn_wg_mem_bytes(q_tile, 0, head_dim_qk, head_dim_v, has_mask, kv_direct, f32_scores);
     if (limit_bytes <= base_q_bytes) {
         return 0;
     }
     const size_t one_kv_bytes =
-        ggml_webgpu_flash_attn_wg_mem_bytes(q_tile, 1, head_dim_qk, head_dim_v, has_mask, kv_direct);
+        ggml_webgpu_flash_attn_wg_mem_bytes(q_tile, 1, head_dim_qk, head_dim_v, has_mask, kv_direct, f32_scores);
     const size_t bytes_per_kv = one_kv_bytes - base_q_bytes;
     if (bytes_per_kv == 0) {
         return 0;
@@ -3357,7 +3365,7 @@ class ggml_webgpu_shader_lib {
         uint32_t max_kv_tile = ggml_webgpu_flash_attn_max_kv_tile(
             context.wg_mem_limit_bytes, decisions.q_tile, decisions.use_sg_matrix ? context.sg_mat_n : 1u,
             key.common.head_dim_qk, key.common.head_dim_v, key.common.has_mask,
-            key.common.k_direct && key.common.v_direct);
+            key.common.k_direct && key.common.v_direct, decisions.use_sg_matrix && context.supports_f32_scores);
 
         // WorkGroup storage size isn't enough for some params with subgroup matrices path (ref. https://github.com/ggml-org/llama.cpp/pull/26566)
         if (max_kv_tile == 0) {
@@ -3407,6 +3415,9 @@ class ggml_webgpu_shader_lib {
                        std::to_string(context.max_subgroup_size);
         } else {
             shader_src = wgsl_flash_attn;
+            if (context.supports_f32_scores) {
+                defines.push_back("F32_SCORES");
+            }
             defines.push_back(std::string("SG_MAT_M=") + std::to_string(context.sg_mat_m));
             defines.push_back(std::string("SG_MAT_N=") + std::to_string(context.sg_mat_n));
             defines.push_back(std::string("SG_MAT_K=") + std::to_string(context.sg_mat_k));

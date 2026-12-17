@@ -45,10 +45,16 @@ var<workgroup> o_shmem: array<f16, Q_TILE * HEAD_DIM_V>; // output shmem
 var<workgroup> mask_shmem: array<f16, Q_TILE * KV_TILE>;
 #endif
 
-// storage for output of Q*K^T scores for online softmax (S matrix from paper)
-// also storage for diagonal matrix during online softmax (P matrix from paper)
-// note that we reuse the same storage for both since we only need one at a time
-var<workgroup> inter_shmem: array<f16, Q_TILE * KV_TILE>;
+// Keep QK scores in f32 through softmax when the adapter supports it.
+// PV still takes f16 inputs.
+#ifdef F32_SCORES
+#define SCORE_TYPE f32
+var<workgroup> p_shmem: array<f16, Q_TILE * KV_TILE>;
+#else
+#define SCORE_TYPE f16
+#define p_shmem inter_shmem
+#endif
+var<workgroup> inter_shmem: array<SCORE_TYPE, Q_TILE * KV_TILE>;
 
 // Storage for row max and exp sum during online softmax
 var<workgroup> row_max_shmem: array<f32, Q_TILE>;
@@ -163,7 +169,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
 #endif
           for (var kv_block = subgroup_id; kv_block < KV_BLOCKS; kv_block += num_subgroups) {
               let inter_offset = kv_block * SG_MAT_N;
-              var acc: subgroup_matrix_result<f16, SG_MAT_N, SG_MAT_M> = subgroupMatrixLoad<subgroup_matrix_result<f16, SG_MAT_N, SG_MAT_M>>(&inter_shmem, inter_offset, false, KV_TILE);
+              var acc: subgroup_matrix_result<SCORE_TYPE, SG_MAT_N, SG_MAT_M> = subgroupMatrixLoad<subgroup_matrix_result<SCORE_TYPE, SG_MAT_N, SG_MAT_M>>(&inter_shmem, inter_offset, false, KV_TILE);
 
               var q_cur = subgroupMatrixLoad<subgroup_matrix_left<f16, SG_MAT_K, SG_MAT_M>>(&q_shmem, 0u, false, HEAD_DIM_QK);
 
@@ -267,7 +273,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
                                  kv_tile + kv_idx < params.seq_len_kv && kv_idx < KV_TILE);
               total_exp_term += subgroupAdd(cur_p);
               if (kv_idx < KV_TILE) {
-                  inter_shmem[kv_idx + q_tile_row * KV_TILE] = f16(cur_p);
+                  p_shmem[kv_idx + q_tile_row * KV_TILE] = f16(cur_p);
               }
           }
 
@@ -291,7 +297,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
 
       workgroupBarrier();
 
-      // we have P (Q_TILE x KV_TILE) in inter_shmem and V (KV_TILE x head_dim_v) in kv_shmem
+      // we have P (Q_TILE x KV_TILE) in p_shmem and V (KV_TILE x head_dim_v) in kv_shmem
       // we want to compute O += P * V across the full KV tile
       for (var head_dim_block = subgroup_id * SG_MAT_N;
            head_dim_block < HEAD_DIM_V;
@@ -306,7 +312,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
               for (var kv_block = 0u; kv_block < KV_BLOCKS; kv_block++) {
                   let p_offset = kv_block * SG_MAT_N;
                   var p_sg_mat: subgroup_matrix_left<f16, SG_MAT_K, SG_MAT_M> = subgroupMatrixLoad<subgroup_matrix_left<f16, SG_MAT_K, SG_MAT_M>>(
-                      &inter_shmem,
+                      &p_shmem,
                       p_offset,
                       false,
                       KV_TILE
