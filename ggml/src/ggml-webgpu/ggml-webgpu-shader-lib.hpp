@@ -2573,7 +2573,9 @@ class ggml_webgpu_shader_lib {
                                    (context.src0->type == GGML_TYPE_F32 || context.src0->type == GGML_TYPE_F16)) ?
                                       1 :
                                       0;
-        key.use_subgroup_matrix = context.supports_subgroup_matrix;
+        const ggml_prec prec = ggml_prec_get_acc(context.dst);
+        // The subgroup matrix kernel accumulates in f16, which can overflow before softmax.
+        key.use_subgroup_matrix = context.supports_subgroup_matrix && prec != GGML_PREC_F32 && prec != GGML_PREC_BF16;
         key.src_overlap         = src_overlap;
 
         auto it = mul_mat_fast_pipelines.find(key);
